@@ -193,25 +193,31 @@ Put the module next to `ftc_sshkey`, in the same modules directory.
 
 ```puppet
 # ==========================================================================
-# Deploys an SSH key pair (~/.ssh/id_rsa and id_rsa.pub) on a per-user basis.
+# Deploys an SSH key pair (~/.ssh/id_rsa and/or id_rsa.pub) on a per-user basis.
 # These are keys a user connects OUT with. For keys that allow logging IN,
 # see ftc_sshkey.
 #
 # Parameters:
 # -----------
 # [*home_dir*]     - Absolute path of the user's home directory. Required.
-# [*private_key*]  - Private key, Sensitive. Encrypted per host in the catalog.
-# [*public_key*]   - Single-line public key (ssh-rsa AAAA... comment).
+# [*private_key*]  - Private key, Sensitive. Optional. Encrypted per host in the catalog.
+# [*public_key*]   - Single-line public key (ssh-rsa AAAA... comment). Optional.
 # [*group*]        - Primary group ownership. Defaults to title.
 # [*key_name*]     - Key file name. Defaults to 'id_rsa'.
 #
+# At least one of private_key or public_key must be set.
+#
 define ftc_userkeys::user_config (
-  String            $home_dir,
-  Sensitive[String] $private_key,
-  String            $public_key,
-  String            $group    = $title,
-  String            $key_name = 'id_rsa',
+  String                      $home_dir,
+  Optional[Sensitive[String]] $private_key = undef,
+  Optional[String]            $public_key  = undef,
+  String                      $group       = $title,
+  String                      $key_name    = 'id_rsa',
 ) {
+
+  if $private_key =~ Undef and $public_key =~ Undef {
+    fail("ftc_userkeys::user_config[${title}]: set private_key, public_key or both")
+  }
 
   $ssh_dir = "${home_dir}/.ssh"
 
@@ -226,25 +232,29 @@ define ftc_userkeys::user_config (
   }
 
   # Private key: encrypted for this host only, decrypted by the agent
-  file { "${ssh_dir}/${key_name}":
-    ensure    => file,
-    owner     => $title,
-    group     => $group,
-    mode      => '0600',
-    backup    => false,
-    show_diff => false,
-    content   => $private_key.unwrap.node_encrypt::secret,
-    require   => File[$ssh_dir],
+  if $private_key =~ NotUndef {
+    file { "${ssh_dir}/${key_name}":
+      ensure    => file,
+      owner     => $title,
+      group     => $group,
+      mode      => '0600',
+      backup    => false,
+      show_diff => false,
+      content   => $private_key.unwrap.node_encrypt::secret,
+      require   => File[$ssh_dir],
+    }
   }
 
   # Public key: not secret
-  file { "${ssh_dir}/${key_name}.pub":
-    ensure  => file,
-    owner   => $title,
-    group   => $group,
-    mode    => '0644',
-    content => "${public_key}\n",
-    require => File[$ssh_dir],
+  if $public_key =~ NotUndef {
+    file { "${ssh_dir}/${key_name}.pub":
+      ensure  => file,
+      owner   => $title,
+      group   => $group,
+      mode    => '0644',
+      content => "${public_key}\n",
+      require => File[$ssh_dir],
+    }
   }
 }
 ```
@@ -263,13 +273,27 @@ class ftc_userkeys (
         home_dir    => $cfg['home_dir'],
         group       => pick($cfg['group'], $user),
         key_name    => pick($cfg['key_name'], 'id_rsa'),
-        private_key => Sensitive($cfg['private_key']),
+        private_key => $cfg['private_key'] ? {
+          undef   => undef,
+          default => Sensitive($cfg['private_key']),
+        },
         public_key  => $cfg['public_key'],
       }
     }
   }
 }
 ```
+
+Each entry can carry both keys, only `private_key`, or only `public_key`:
+
+| Hiera entry has | Result on matching hosts |
+| --- | --- |
+| Both keys | `id_rsa` and `id_rsa.pub` |
+| Only `private_key` | `id_rsa` only |
+| Only `public_key` | `id_rsa.pub` only; no eyaml needed for that entry |
+| Neither | Compile fails with an error naming the user |
+
+Dropping a key from an existing entry stops Puppet managing that file but does not delete it from the hosts.
 
 What each part does:
 
