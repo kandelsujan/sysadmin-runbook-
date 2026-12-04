@@ -4,7 +4,7 @@ Dec 4, 2026 · @Sujan
 
 ## Overview
 
-One shared RSA key is deployed as `/home/deploy/.ssh/id_rsa` to 1,500 hosts. The key stays encrypted at every stage except in the Puppet server's memory during compilation and in the final file on each host.
+One shared RSA key pair for the `appprod` user goes to 1,500 hosts: the private key as `~appprod/.ssh/id_rsa` and the public key as `~appprod/.ssh/id_rsa.pub`. No other host receives either file. The private key stays encrypted at every stage except in the Puppet server's memory during compilation and in the final file on each host. The public key is not secret and is stored as plain text.
 
 | Host group | Hosts | Certname pattern |
 | --- | --- | --- |
@@ -22,13 +22,13 @@ How the key flows:
 
 Where the key is encrypted:
 
-| Location | State |
-| --- | --- |
-| Git / control repo | Encrypted (eyaml PKCS7) |
-| Puppet server disk and backups | Encrypted (eyaml) |
-| Catalog, cached catalog, PuppetDB, reports | Encrypted per host (node\_encrypt) |
-| Puppet server memory during compile | Plaintext, briefly |
-| `/home/deploy/.ssh/id_rsa` on each host | Plaintext, mode 0600 |
+| Location | Private key `id_rsa` | Public key `id_rsa.pub` |
+| --- | --- | --- |
+| Git / control repo | Encrypted (eyaml PKCS7) | Plain text |
+| Puppet server disk and backups | Encrypted (eyaml) | Plain text |
+| Catalog, cached catalog, PuppetDB, reports | Encrypted per host (node\_encrypt) | Plain text |
+| Puppet server memory during compile | Plaintext, briefly | Plain text |
+| `~appprod/.ssh/` on each of the 1,500 hosts | Plaintext, mode 0600 | Plain text, mode 0644 |
 
 ## Prerequisites
 
@@ -43,9 +43,8 @@ You need the following before starting:
 Gather these inputs:
 
 - [ ] The three certname regexes (A, B, C)
-- [ ] The target server(s) the key logs into, and the account used there
-- [ ] The command the key is allowed to run on the target (for `command=`)
-- [ ] The source network ranges of the 1,500 hosts (for `from=`)
+- [ ] Confirmation that the `appprod` user and its home directory exist on all 1,500 hosts
+- [ ] The `appprod` home directory path, if it is not `/home/appprod`
 
 ## Step 1: Install hiera-eyaml and node\_encrypt
 
@@ -70,71 +69,69 @@ mod 'puppetlabs-node_encrypt'
 
 Deploy the environment, for example with `r10k deploy environment production -m`. Pin the module to a version once you have tested it.
 
-## Step 2: Create and protect the eyaml keys
+## Step 2: Check the existing eyaml keys
 
-**2.1 Generate the key pair** on the primary Puppet server:
+The eyaml keys already exist in `/etc/puppetlabs/puppet/eyaml/` and the control repo already uses them. **Do not run `eyaml createkeys` again:** new keys would make every existing `ENC[...]` value in the repo unreadable.
+
+**2.1 Confirm the keys are on every Puppet server** (primary and all compile servers), with the same checksum everywhere:
 
 ```bash
-mkdir -p /etc/puppetlabs/puppet/eyaml
-cd /etc/puppetlabs/puppet/eyaml
-eyaml createkeys \
-  --pkcs7-private-key=private_key.pkcs7.pem \
-  --pkcs7-public-key=public_key.pkcs7.pem
+sha256sum /etc/puppetlabs/puppet/eyaml/*.pem
 ```
 
-**2.2 Lock down permissions** so only Puppet server can read the private key:
+**2.2 Confirm permissions** so only Puppet server can read the private key:
+
+```bash
+ls -l /etc/puppetlabs/puppet/eyaml/
+# private_key.pkcs7.pem should be owned by puppet and mode 0400 (or 0600)
+```
+
+Fix them if needed:
 
 ```bash
 chown -R puppet:puppet /etc/puppetlabs/puppet/eyaml
 chmod 0500 /etc/puppetlabs/puppet/eyaml
 chmod 0400 /etc/puppetlabs/puppet/eyaml/private_key.pkcs7.pem
-chmod 0444 /etc/puppetlabs/puppet/eyaml/public_key.pkcs7.pem
 ```
 
-**2.3 Copy both keys to every compile server**, to the same path with the same permissions. Use scp or rsync over SSH, never Git.
+**2.3 Check the backup of the private key.** A copy should be in your password manager or vault, and `/etc/puppetlabs/puppet/eyaml/` should be excluded from normal server backups and snapshots.
 
-**2.4 Protect backups:**
+**2.4 Get the public key** onto the admin host where you encrypt values (`public_key.pkcs7.pem`). It can only encrypt, never decrypt.
 
-- **Offline backup.** Store a copy of `private_key.pkcs7.pem` in your password manager or vault. Losing it means every eyaml value in the repo is unreadable.
-- **Exclude from server backups.** Exclude `/etc/puppetlabs/puppet/eyaml/` from normal server backups and snapshots, so a stolen backup contains only ciphertext.
+## Step 3: Hiera configuration
 
-**2.5 Distribute the public key** to admins who encrypt values. Anyone can encrypt with it, but no one can decrypt with it.
+The existing `hiera.yaml` needs no change. The key pairs go in the **Common secrets** level, `data/common.eyaml`, which every host reads. The `allowed_hosts` match in the class decides which hosts actually get each key.
 
-## Step 3: Configure Hiera
+| Hiera level | File | Used for |
+| --- | --- | --- |
+| Per-node secrets | `data/nodes/<certname>.eyaml` | Not used |
+| Per-role secrets | `data/roles/<node_role>.eyaml` | Not used (see the warning below) |
+| Common secrets | `data/common.eyaml` | `ftc_userkeys::users` |
+| Common | `data/common.yaml` | `lookup_options` for `ftc_userkeys::users` |
 
-In the control repo's `hiera.yaml`, add an eyaml level ahead of your normal YAML levels:
+**Don't use the Per-role secrets level for these keys.** That level is selected by `facts.node_role`, and facts are reported by the agent itself. A compromised host could set its own `node_role` fact and receive another role's secrets. The `allowed_hosts` check uses `$trusted['certname']`, which comes from the signed certificate and can't be faked.
 
-```yaml
----
-version: 5
-defaults:
-  datadir: data
-  data_hash: yaml_data
+**Why `common.eyaml` is safe for these keys.** "Common" means every host's catalog compile reads the file, not that every host receives its contents:
 
-hierarchy:
-  - name: "Secrets (eyaml)"
-    lookup_key: eyaml_lookup_key
-    paths:
-      - "secrets/nodes/%{trusted.certname}.eyaml"
-      - "secrets/common.eyaml"
-    options:
-      pkcs7_private_key: /etc/puppetlabs/puppet/eyaml/private_key.pkcs7.pem
-      pkcs7_public_key:  /etc/puppetlabs/puppet/eyaml/public_key.pkcs7.pem
+- **Hosts never read Hiera.** Only the Puppet server reads and decrypts `common.eyaml`, in memory, during compilation.
+- **Only matching hosts get a key.** A pair enters a host's catalog only when its certname matches `allowed_hosts`. For every other host the decrypted value is discarded and never sent.
+- **The match can't be faked.** It uses `$trusted['certname']` from the signed certificate.
+- **What is sent stays encrypted.** Matching hosts receive the private key encrypted for that host only (node\_encrypt), so one host's catalog or cache is useless on another.
 
-  - name: "Per-node data"
-    path: "nodes/%{trusted.certname}.yaml"
+What the security actually depends on is accurate `allowed_hosts` regexes (Step 7), review of who can deploy code to the control repo, and protection of the eyaml private key. Per-node `.eyaml` files would add 1,500 copies of the same ciphertext with no gain, because the Puppet server decrypts them the same way.
 
-  - name: "Common data"
-    path: "common.yaml"
-```
+Optional cleanup: the `&eyaml_options` anchor is defined twice, in Per-node secrets and Per-role secrets. YAML accepts this, but the second one can simply be `options: *eyaml_options`.
 
-In `data/common.yaml`, make the key `Sensitive` on lookup, so it is redacted in logs and errors:
+In `data/common.yaml`, make the key pair hash `Sensitive` on lookup, so it is redacted in logs and errors:
 
 ```yaml
 lookup_options:
-  profile::shared_ssh_key::private_key:
+  ftc_userkeys::users:
     convert_to: Sensitive
+    merge: hash
 ```
+
+`merge: hash` lets you define pairs at several Hiera levels without one level replacing the others.
 
 ## Step 4: Generate the SSH key and encrypt it into Hiera
 
@@ -142,31 +139,39 @@ lookup_options:
 
 ```bash
 umask 077
-ssh-keygen -t rsa -b 4096 -N '' -C shared-deploy -f id_rsa
+ssh-keygen -t rsa -b 4096 -N '' -C appprod -f id_rsa
 ```
 
-**4.2 Encrypt it into eyaml block format.** Using `-f` reads the file as-is, which keeps the trailing newline SSH needs.
+**4.2 Encrypt the private key** as a single-line string. Using `-f` reads the file as-is, which keeps the trailing newline SSH needs.
 
 ```bash
-eyaml encrypt \
-  --pkcs7-public-key=public_key.pkcs7.pem \
-  --label 'profile::shared_ssh_key::private_key' \
-  --output block \
-  -f id_rsa
+eyaml encrypt --pkcs7-public-key=public_key.pkcs7.pem -o string -f id_rsa
 ```
 
-**4.3 Paste the output into `data/secrets/common.eyaml`:**
+**4.3 Add the `appprod` entry** to `data/common.eyaml`. Paste the `ENC[...]` output as `private_key`, and the single line of `id_rsa.pub` as `public_key`. The public key is not secret, so it stays plain text in the same entry.
 
 ```yaml
----
-profile::shared_ssh_key::private_key: >
-  ENC[PKCS7,MIIH...long block...]
+ftc_userkeys::users:
+  appprod:
+    home_dir: /home/appprod
+    group: production          # only if appprod's primary group is not 'appprod'
+    # key_name: id_rsa         # optional, this is the default
+    allowed_hosts:
+      - '^PATTERN_A$'          # 1,200 hosts
+      - '^PATTERN_B$'          # 200 hosts
+      - '^PATTERN_C$'          # 100 hosts
+    public_key: 'ssh-rsa AAAAB3NzaC1yc2E... appprod'
+    private_key: ENC[PKCS7,MIIH...]
 ```
+
+The entry's name is the username, so each user has one key pair.
+
+In these YAML strings, regexes take single backslashes, for example `'^app\d{4}\.example\.com$'`. Use single quotes so YAML leaves backslashes alone.
 
 **4.4 Verify the value decrypts** on the Puppet server before committing. Run this for one allowed host:
 
 ```bash
-puppet lookup profile::shared_ssh_key::private_key \
+puppet lookup ftc_userkeys::users \
   --node app0001.example.com --environment production --explain | head
 ```
 
@@ -178,57 +183,104 @@ The output should show the eyaml level and a `Sensitive` value, not an error.
 shred -u id_rsa
 ```
 
-Keep `id_rsa.pub`; you need it for the target servers in Step 8.
+## Step 5: Write the ftc\_userkeys module
 
-## Step 5: Write the profile class
+`ftc_userkeys` follows the same pattern as `ftc_icewm::user_config`: a defined type whose title is the username, plus a class that reads every user's key pair from Hiera. A host gets only the pairs whose `allowed_hosts` match its certname. Adding a user later is a data change only.
 
-Create `site-modules/profile/manifests/shared_ssh_key.pp`:
+Put the module next to `ftc_sshkey`, in the same modules directory.
+
+**5.1 Defined type** in `ftc_userkeys/manifests/user_config.pp`:
 
 ```puppet
-# Deploys the shared deploy SSH key, encrypted per host in the catalog.
-class profile::shared_ssh_key (
+# ==========================================================================
+# Deploys an SSH key pair (~/.ssh/id_rsa and id_rsa.pub) on a per-user basis.
+# These are keys a user connects OUT with. For keys that allow logging IN,
+# see ftc_sshkey.
+#
+# Parameters:
+# -----------
+# [*home_dir*]     - Absolute path of the user's home directory. Required.
+# [*private_key*]  - Private key, Sensitive. Encrypted per host in the catalog.
+# [*public_key*]   - Single-line public key (ssh-rsa AAAA... comment).
+# [*group*]        - Primary group ownership. Defaults to title.
+# [*key_name*]     - Key file name. Defaults to 'id_rsa'.
+#
+define ftc_userkeys::user_config (
+  String            $home_dir,
   Sensitive[String] $private_key,
-  String            $user = 'deploy',
+  String            $public_key,
+  String            $group    = $title,
+  String            $key_name = 'id_rsa',
 ) {
-  # Only these certnames may receive the key. $trusted cannot be faked by the agent.
-  $allowed = [
-    /^PATTERN_A$/,   # 1,200 hosts
-    /^PATTERN_B$/,   # 200 hosts
-    /^PATTERN_C$/,   # 100 hosts
-  ]
 
-  unless $allowed.any |$re| { $trusted['certname'] =~ $re } {
-    fail("${trusted['certname']} is not allowed the shared SSH key")
+  $ssh_dir = "${home_dir}/.ssh"
+
+  # Provision .ssh directory
+  if !defined(File[$ssh_dir]) {
+    file { $ssh_dir:
+      ensure => directory,
+      owner  => $title,
+      group  => $group,
+      mode   => '0700',
+    }
   }
 
-  file { "/home/${user}/.ssh":
-    ensure => directory,
-    owner  => $user,
-    group  => $user,
-    mode   => '0700',
-  }
-
-  file { "/home/${user}/.ssh/id_rsa":
+  # Private key: encrypted for this host only, decrypted by the agent
+  file { "${ssh_dir}/${key_name}":
     ensure    => file,
-    owner     => $user,
-    group     => $user,
+    owner     => $title,
+    group     => $group,
     mode      => '0600',
     backup    => false,
     show_diff => false,
     content   => $private_key.unwrap.node_encrypt::secret,
-    require   => File["/home/${user}/.ssh"],
+    require   => File[$ssh_dir],
+  }
+
+  # Public key: not secret
+  file { "${ssh_dir}/${key_name}.pub":
+    ensure  => file,
+    owner   => $title,
+    group   => $group,
+    mode    => '0644',
+    content => "${public_key}\n",
+    require => File[$ssh_dir],
+  }
+}
+```
+
+**5.2 Class** in `ftc_userkeys/manifests/init.pp`:
+
+```puppet
+# Reads user key pairs from Hiera and deploys those allowed on this host.
+# $trusted['certname'] comes from the host's certificate and cannot be faked.
+class ftc_userkeys (
+  Sensitive[Hash] $users = Sensitive({}),
+) {
+  $users.unwrap.each |String $user, Hash $cfg| {
+    if $cfg['allowed_hosts'].any |$re| { $trusted['certname'] =~ $re } {
+      ftc_userkeys::user_config { $user:
+        home_dir    => $cfg['home_dir'],
+        group       => pick($cfg['group'], $user),
+        key_name    => pick($cfg['key_name'], 'id_rsa'),
+        private_key => Sensitive($cfg['private_key']),
+        public_key  => $cfg['public_key'],
+      }
+    }
   }
 }
 ```
 
 What each part does:
 
-- **`$trusted['certname']` allowlist.** Replaces `auth.conf` as the access control, and the class fails to compile for any host outside the three patterns. Puppet regexes need single backslashes, for example `/^app\d{4}\.example\.com$/`.
-- **`.node_encrypt::secret`.** Encrypts the value on the server with this host's certificate and adds a Deferred decrypt that runs on the agent. The catalog holds only ciphertext.
-- **`backup => false`.** Stops the agent from keeping old keys in its clientbucket.
-- **`show_diff => false`.** Keeps content out of agent output and reports.
+- **`allowed_hosts` matching.** Controls access. A user whose patterns don't match the host's certname never enters that host's catalog, so other hosts get nothing.
+- **`.node_encrypt::secret`.** Encrypts the private key on the server with this host's certificate and adds a Deferred decrypt that runs on the agent. The catalog holds only ciphertext.
+- **`backup => false` and `show_diff => false`.** Keep old private keys out of the clientbucket, and keep content out of agent output and reports.
+- **`!defined(File[$ssh_dir])`.** Same guard as `ftc_icewm`: if another module already manages `~/.ssh`, this one doesn't redeclare it. Search the control repo for `appprod/.ssh` before rollout.
+- **`pick()`.** Comes from `puppetlabs-stdlib`; add it to the `Puppetfile` if it is not there.
+- **Users must exist.** Each user must already exist on the matching hosts, or the `file` resources fail.
 
-Assign the class to the 1,500 hosts through your existing roles, for example `include profile::shared_ssh_key` in the relevant role classes. The allowlist is a safety net, not the classification.
+**5.3 Include the class.** Add `include ftc_userkeys` to the roles of the 1,500 hosts, or to every host. Including it widely is safe because the `allowed_hosts` match decides who gets each key.
 
 ## Step 6: Make encryption work on compile servers
 
@@ -273,57 +325,59 @@ Regex rules:
 - **Dots.** Escape them as `\.`.
 - **Backslashes.** Use single backslashes in both grep and Puppet regex literals (`/.../`).
 
-## Step 8: Restrict the key on target servers
-
-This limits what a leaked copy of the key can do, which matters because root on any of the 1,500 hosts can read it. On each server the key logs into, add `id_rsa.pub` to the target account's `authorized_keys`:
-
-```
-from="10.20.0.0/16",restrict,command="/usr/local/bin/allowed-task" ssh-rsa AAAA... shared-deploy
-```
-
-| Option | Effect |
-| --- | --- |
-| `from=` | Key only works from the hosts' network ranges (comma-separate several CIDRs) |
-| `restrict` | Disables port, agent and X11 forwarding and the PTY |
-| `command=` | Key can only run this one command, never a shell |
-
-Further hardening on the target servers:
-
-- **Unprivileged account.** The target account has no sudo rights.
-- **Verbose logging.** Set `LogLevel VERBOSE` in `sshd_config` so each login logs the key fingerprint.
-- **RSA signatures.** OpenSSH 8.8 and later reject SHA-1 `ssh-rsa` signatures. RSA keys still work through rsa-sha2-256/512 when both ends are current.
-
-If Puppet manages the target servers, push `authorized_keys` with an `ssh_authorized_key` resource and its `options` parameter.
-
-## Step 9: Roll out and verify
+## Step 8: Roll out and verify
 
 Roll out in batches so a mistake affects a few hosts, not 1,500.
 
-1. **Target servers first.** Put the restricted public key in place (Step 8) before any host has the private key.
-2. **Canary: 3 hosts per group (9 total).** Run `puppet agent -t` on each, then check:
-   - `stat -c '%a %U' /home/deploy/.ssh/id_rsa` shows `600 deploy`
-   - `sudo -u deploy ssh -i /home/deploy/.ssh/id_rsa target-server` runs the allowed command
-3. **Check the catalog is encrypted.** On a canary, confirm the cached catalog holds no plaintext key:
+1. **Canary: 3 hosts per group (9 total).** Run `puppet agent -t` on each, then check:
+   - `stat -c '%a %U %n' ~appprod/.ssh/id_rsa ~appprod/.ssh/id_rsa.pub` shows `600 appprod` and `644 appprod`
+   - `sudo -u appprod ssh-keygen -y -f ~appprod/.ssh/id_rsa` prints the same key as `id_rsa.pub`, which proves the pair matches
+2. **Check the catalog is encrypted.** On a canary, confirm the cached catalog holds no plaintext private key:
    - `grep -c 'BEGIN OPENSSH\|BEGIN RSA' /opt/puppetlabs/puppet/cache/client_data/catalog/$(puppet config print certname).json` returns `0`
-4. **Negative test.** Add the class to one host outside the patterns. Its agent run must fail with "is not allowed the shared SSH key". Then remove the class.
-5. **Group C (100 hosts).** Review Puppet reports for failures before continuing.
-6. **Group B (200 hosts).**
-7. **Group A (1,200 hosts).** Let the normal agent run interval spread the load.
-8. **Confirm coverage** in PuppetDB:
+3. **Negative test.** On one host that includes the class but matches no pattern, run `puppet agent -t`. The run must succeed and create neither file.
+4. **Group C (100 hosts).** Review Puppet reports for failures before continuing.
+5. **Group B (200 hosts).**
+6. **Group A (1,200 hosts).** Let the normal agent run interval spread the load.
+7. **Confirm coverage** in PuppetDB: both files should be reported by exactly 1,500 hosts.
 
 ```bash
-puppet query 'resources[certname]{ type = "File" and title = "/home/deploy/.ssh/id_rsa" }' | jq length   # expect 1500
+puppet query 'resources[certname]{ type = "File" and title = "/home/appprod/.ssh/id_rsa" }' | jq length       # expect 1500
+puppet query 'resources[certname]{ type = "File" and title = "/home/appprod/.ssh/id_rsa.pub" }' | jq length   # expect 1500
 ```
+
+## Adding another user
+
+A new user needs a Hiera entry and no code change:
+
+1. **Generate a key pair** for the user (Step 4.1, with `-C <user>`).
+2. **Encrypt the private key** (Step 4.2).
+3. **Add an entry** under `ftc_userkeys::users`, named after the user, with `home_dir`, `allowed_hosts`, `public_key` and `private_key`. Add `group` or `key_name` only if they differ from the defaults.
+4. **Test the new `allowed_hosts` patterns** against PuppetDB (Step 7). A loose regex silently gives the key to extra hosts.
+5. **Confirm the user exists** on every matching host, and that those hosts include `ftc_userkeys`.
+6. **Roll out** with a canary first (Step 8).
+
+Example entry:
+
+```yaml
+  appbatch:
+    home_dir: /opt/appbatch
+    allowed_hosts:
+      - '^batch\d{2}\.example\.com$'
+    public_key: 'ssh-rsa AAAA... appbatch'
+    private_key: ENC[PKCS7,MIIH...]
+```
+
+To remove a user's keys, delete the entry, then remove the files from the hosts. Removing an entry stops Puppet managing the files but does not delete them.
 
 ## Key rotation
 
 Rotation needs one commit and no host-side work. Rotate on a fixed schedule, and immediately when a host is compromised or someone with root access leaves.
 
-1. **Generate a new key** (Step 4.1).
-2. **Add the new public key** to `authorized_keys` on all target servers, next to the old one, with the same restrictions.
-3. **Re-encrypt into Hiera.** Encrypt the new private key (Step 4.2), replace the value in `data/secrets/common.eyaml`, commit and deploy. All 1,500 hosts get the new key within one agent run interval.
-4. **Verify.** Confirm the `id_rsa` resource changed on all hosts, using Puppet reports or a PuppetDB events query.
-5. **Remove the old public key** from `authorized_keys`.
+1. **Generate a new key pair** (Step 4.1).
+2. **If the key is trusted anywhere else,** for example in an `authorized_keys` file that other teams manage, add the new public key there first, next to the old one.
+3. **Update Hiera.** In the user's entry in `data/common.eyaml`, replace `private_key` with the new encrypted value (Step 4.2) and `public_key` with the new public key, in one commit. Deploy it. All matching hosts get the new pair within one agent run interval.
+4. **Verify.** Confirm both files changed on all hosts, using Puppet reports or a PuppetDB events query.
+5. **Remove the old public key** from wherever it was trusted.
 
 To rotate the eyaml keys themselves:
 
@@ -335,7 +389,7 @@ To rotate the eyaml keys themselves:
 
 Remaining risks, by design:
 
-- **Root on any of the 1,500 hosts** can read the key. Step 8 restrictions limit the damage.
+- **Root on any of the 1,500 hosts** can read the private key. Keep the `appprod` account unprivileged, and limit wherever the key is trusted (for example `from=` and `command=` in `authorized_keys`).
 - **Root on a Puppet server** holds the eyaml private key and can decrypt it.
 - **Anyone who can deploy Puppet code** could write code that exposes the key on a host. Require reviewed pull requests for the control repo.
 
@@ -344,16 +398,18 @@ Troubleshooting:
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | `Lookup of key ... failed` / decrypt error | eyaml private key missing or unreadable on that compile server | Check path and `puppet` ownership (Step 2.3) |
-| `Unknown function node_encrypt::secret` | Module not deployed to the environment | Check the `Puppetfile` and redeploy (Step 1.3) |
+| `Unknown function node_encrypt::secret` or `pick` | Module not deployed to the environment | Add `puppetlabs-node_encrypt` and `puppetlabs-stdlib` to the `Puppetfile` and redeploy |
 | Certificate not found when compiling | Compile server lacks the host's public cert | Classify servers with `node_encrypt::certificates` (Step 6) |
 | Agent fails decrypting the Deferred value | Host's certificate was regenerated after compile, or catalog is stale | Rerun `puppet agent -t` |
-| `is not allowed the shared SSH key` | Certname matches no pattern | Intended for unlisted hosts; otherwise fix the regex (Step 7) |
+| Host gets no key files | Certname matches no `allowed_hosts` pattern, or the host doesn't include the class | Intended for unlisted hosts; otherwise fix the regex (Step 7) or the role |
+| `Could not find user appprod` | User missing on that host | Create the user before applying |
 | SSH `Load key: invalid format` | Missing trailing newline in the encrypted value | Re-encrypt with `-f` (Step 4.2) |
 
 Open items:
 
-- [ ] Replace `PATTERN_A`, `PATTERN_B`, `PATTERN_C` with the real regexes and confirm counts (Step 7)
-- [ ] Confirm target account, `command=` and `from=` ranges (Step 8)
+- [ ] Replace `PATTERN_A`, `PATTERN_B`, `PATTERN_C` in the `appprod` entry with the real regexes and confirm counts (Step 7)
+- [ ] Confirm `appprod` exists on all 1,500 hosts and its home directory path (Step 4.3)
+- [ ] Confirm `puppetlabs-stdlib` is in the `Puppetfile`
 - [ ] Test the `node_encrypt::secret` syntax against the pinned module version in a dev environment
 - [ ] Agree on a rotation interval and owner
 
